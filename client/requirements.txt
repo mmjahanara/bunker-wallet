@@ -1,0 +1,4 @@
+trezor>=0.20
+eth-account>=0.13
+requests
+pytest
