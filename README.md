@@ -14,6 +14,8 @@ A minimal, readable implementation of **bunker mode** (ECDSA key rotation for po
 ## Quick start (local chain)
 
 ```sh
+git clone --recurse-submodules git@github.com:mmjahanara/bunker-wallet.git && cd bunker-wallet
+# (already cloned? run: git submodule update --init)
 python3 -m venv client/.venv && client/.venv/bin/pip install -r client/requirements.txt
 ./scripts/e2e.sh                 # anvil + deploy + all tests + a CLI session (software signer)
 SIGNER=trezor ./scripts/e2e.sh   # same session signed on a connected Trezor
