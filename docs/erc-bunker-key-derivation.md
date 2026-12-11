@@ -1,45 +1,57 @@
 ---
 eip: TBD
 title: One-Time Key Derivation for Smart Accounts
-description: Hardware-wallet compatible BIP-32 paths for accounts that never reuse an ECDSA key
+description: BIP-32 paths, an ERC-4337 binding and a signer policy for accounts with one-time ECDSA keys. 
 author: TBD
 discussions-to: TBD
 status: Draft
 type: Standards Track
 category: ERC
+requires: 4337
 created: 2026-12-09
 ---
 
 ## Abstract
 
-This ERC specifies how a wallet derives the keys of a **one-time-key account**: a smart account in which every
-ECDSA key signs exactly one operation, and that operation names the key that replaces it. All keys come from the
-user's existing BIP-39 seed through ordinary BIP-32/BIP-44 paths that hardware wallets accept with their default
-safety settings. Any compliant wallet or emergency tool can therefore find an account and its current keys from
-the seed alone, using only public on-chain state. The ERC also defines the one read-only function an account must
-expose for that recovery, and the rules wallets must follow so the derivation does not undo the security of
-one-time keys.
+This ERC specifies how a wallet derives the keys of a one-time-key ERC-4337 account in which
+every ECDSA key signs exactly one operation. All keys come from the user's existing BIP-39 seed. Two layouts are defined:
+
+1. The **dedicated** layout lives under a purpose of its own, with
+every level hardened and the chain ID in the path. It relies on a signer policy that no device implements yet.
+2. The **fallback** layout uses the BIP-44 shape that hardware wallets accept today, but with weaker implied security guarantees. 
+
+A wallet uses the dedicated layout when the signer supports it and the fallback layout otherwise. Either
+way, a compliant wallet can find an account and its current keys from the seed and public on-chain state.
+
+Around the derivation, the ERC defines four more things: 
+
+1. How the account binds the replacement key into the signed operation
+2. What it exposes for key discovery
+3. The rules a wallet must follow
+4. The policy a signer must apply to the dedicated subtree
 
 ## Motivation
 
-A secp256k1 public key is revealed by its first signature. If quantum computers can eventually recover private
-keys from public keys, every key that has ever signed is at risk. Before the first signature, a key is protected
-by a 160-bit hash: its address. An account that signs with each key only once, and retires the key in the same
-operation, only exposes a public key while that operation is waiting to be included. That reduces the exposure
-window to inclusion time, with today's hardware signers and today's EVM, and without post-quantum signatures.
+Should quantum computers one day recover private keys from public keys, every key that has ever signed will be at risk. 
+However, before its first signature, a key is protected by a 160-bit hash: its address. An account that signs with each key only once, retiring it in the same
+operation, exposes a public key for no longer than that operation waits for inclusion. This works with today's hardware signers, on today's EVM, without post-quantum
+signatures.
 
-Such an account needs a new key for every operation. If wallets choose those keys in their own ways:
+Such an account will need a fresh key for every operation. However, if each wallet chose those keys in its own way, a few problems might arise:
 
-- a user can't recover their account with another wallet, or with an emergency tool that is independent of the
-  wallet that created it;
-- keys may land on paths a hardware wallet refuses, or that it only signs after weakening its safety checks;
-- keys may collide with the paths ordinary wallets use on the same seed, so a key the account still relies on
-  may already have signed as a normal address;
-- BIP-32 non-hardened derivation can let one broken key reveal all the others (see
+- A user could not find their account with another wallet, nor with an emergency tool independent of the wallet that created it.
+- Keys could land on paths a hardware wallet refuses.
+- Keys could collide with the paths ordinary wallets use on the same seed. A key the account still relies on
+  might already have signed as a normal address.
+- Keys could share a non-hardened parent. Signers export the extended public key of such a parent to the host
+  without confirmation. That reveals every public key under it, thereby defeating the scheme (see
   [Security Considerations](#security-considerations)).
 
-This ERC fixes one derivation that avoids these problems and works on every Trezor model with default safety
-checks. It uses no new backup material: the user's existing seed, plus an optional passphrase, is all they need.
+The dedicated layout avoids all four, given a signer that implements the policy in
+[Signer requirements](#signer-requirements). The fallback layout avoids the first three on hardware available
+today. 
+
+Neither layouts use new backup material, they only require the user's existing seed, plus their passphrase if they use one.
 
 ## Specification
 
@@ -49,349 +61,248 @@ RECOMMENDED", "MAY", and "OPTIONAL" in this document are to be interpreted as de
 ### Definitions
 
 - **Seed**: a BIP-39 seed (mnemonic plus optional passphrase) held by the user's signer.
-- **Vault** `v`: one one-time-key account on one chain, identified by an integer `0 ≤ v ≤ 89`.
-- **Lane** `L`: a sequence of keys within a vault. `L = 0` is the **rotating lane**: the keys the user's normal
-  wallet signs operations with. `L = 1` is the **exit lane**: keys used only by an emergency exit tool.
-- **Index** `i`: a key's position in its lane, `0 ≤ i ≤ 1,000,000`.
-- **One-time key**: a key that signs exactly one operation. That operation retires the key and activates the key
-  at index `i + 1` of the same lane.
+- **Chain** `c`: the EIP-155 chain ID of the chain an account is deployed on.
+- **Vault** `v`: one one-time-key account on one chain, identified by a small integer.
+- **Lane** `L`: a sequence of keys within a vault. `L = 0` is the **emergency lane**: keys used only by an
+  emergency tool. `L = 1` is the **rotating lane**: the keys the user's normal wallet signs with. Lanes are a
+  wallet convention; the account gives every active key the same authority.
+- **Index** `i`: a key's position in its lane.
 - **Key states**: `UNUSED = 0` (never authorized), `ACTIVE = 1` (may sign one operation), `RETIRED = 2` (has
-  signed; can never be authorized again).
+  signed or was retired; can never be authorized again).
 
 ### Derivation paths
 
-The key `(v, L, i)` is derived with BIP-32 from the seed at the following path, with `a = 100 − v`:
+Let `P` be the purpose number assigned to this ERC (TBD, see
+[Backwards Compatibility](#backwards-compatibility)) and `E` this ERC's number. The key `(c, v, L, i)` is
+derived with BIP-32 from the seed at one of the following paths:
 
-| Profile | Path | Notes |
-|---------|------|-------|
-| `strict` (default) | `m/44'/60'/a'/L/i` | Accepted by hardware wallets that enforce BIP-44 shape, including Trezor with default safety checks |
-| `hardened` | `m/44'/60'/a'/L'/i'` | Every key on its own hardened branch; OPTIONAL |
+| Layout | Path | Ranges |
+|--------|------|--------|
+| `dedicated` | `m/P'/60'/E'/c'/v'/L'/i'` | `0 ≤ c < 2^31`, `0 ≤ v ≤ 100`, `L ∈ {0, 1}`, `0 ≤ i ≤ 1,000,000` |
+| `fallback` | `m/44'/60'/a'/L/i` with `a = 100 − v` | `0 ≤ v ≤ 89`, `L ∈ {0, 1}`, `0 ≤ i ≤ 1,000,000` |
 
-The address of a key is the standard Ethereum address of its public key.
+In the dedicated layout every level is hardened. The first level is this ERC's purpose, as in BIP-43. The
+second is the SLIP-44 coin type for Ethereum. The third is this ERC's number, so the scheme owns exactly the
+subtree `m/P'/60'/E'`. The chain ID is a path component, so a key exists for exactly one chain. Vaults are
+numbered per chain, from `0`. A chain ID that does not fit in a hardened index (`c ≥ 2^31`) is not supported by
+this layout.
 
-A vault MUST use a single profile for its whole life. Wallets MUST support `strict` and MAY support `hardened`.
+In the fallback layout the path is a standard BIP-44 Ethereum path. The chain is not in the path, so a vault is
+numbered per seed and bound to one chain by the wallet. Lane and index are non-hardened because current hardware
+wallets require it. Vault numbers count down from account `100'` so that accounts `0'` to `10'` stay free for
+ordinary wallets.
 
-### Initial keys and succession
+The address of a key is the standard Ethereum address of its public key. Wallets MUST support both layouts.
+They MUST use the dedicated layout whenever the signer accepts it, the fallback layout otherwise.
 
-1. A vault's account MUST be created with exactly the two keys `(v, 0, 0)` and `(v, 1, 0)` as its initial ACTIVE
-   keys, in that order where an order is needed (e.g. as factory arguments).
-2. When the key `(v, L, i)` signs an operation, the operation MUST name `(v, L, i + 1)` as its successor.
-3. A wallet MUST NOT name any other successor, and MUST NOT go back to a lower index.
+### Account
 
-### Account interface
+A compliant account is an ERC-4337 account with the following properties.
 
-For recovery, a compliant account MUST expose:
+**Key table.** The account keeps a state for every address, `UNUSED` by default, which it exposes as:
 
 ```solidity
 /// @notice The state of `key` in this account: 0 = UNUSED, 1 = ACTIVE, 2 = RETIRED.
 function keyState(address key) external view returns (uint8);
 ```
 
-The account MUST NOT move a key from `RETIRED` to any other state, and MUST NOT move a key from `ACTIVE` back to
-`UNUSED`. How the account validates signatures and binds the successor into the signed message is outside the
-scope of this ERC.
+A key MUST NOT move from `RETIRED` to any other state, nor from `ACTIVE` back to `UNUSED`.
+
+**Replacement in calldata.** The execution entry point of the account takes the replacement key as its first
+argument:
+
+```solidity
+function rotateAndExecute(address next, Call[] calldata calls) external;
+```
+
+Validation reads `next` from the first word after the selector of `userOp.callData`. The standard
+ERC-4337 `userOpHash` commits to `callData`, hence to `next`. No other digest is signed.
+
+**Rotation during validation.** When validating a UserOperation, the account recovers the signer from
+`userOpHash` and the 65-byte signature, then requires `keyState(signer) == ACTIVE`, `next != 0` and
+`keyState(next) == UNUSED`. Only then does it set `keyState(signer) = RETIRED` and `keyState(next) = ACTIVE`.
+This happens during validation, before execution, so an execution failure cannot undo it.
+
+**Signature types.** The signature is `r ‖ s ‖ v`, with Safe's convention for `v`:
+
+| `v` | Signed value |
+|-----|--------------|
+| 27 or 28 | the EIP-712 digest `userOpHash` itself (`PackedUserOperation` under the ERC-4337 domain) |
+| 31 or 32 | the EIP-191 `personal_sign` wrapping of the 32 bytes of `userOpHash`, recovered with `v − 4` |
+
+Both types authenticate the same operation. Hardware wallets available today produce the second.
+
+**Additional keys.** An authenticated execution MAY, by a call of the account to itself, authorize further keys
+(`UNUSED` to `ACTIVE`) or retire keys (any state to `RETIRED`). This is how a lane comes to hold several active
+keys at once. It is also how an emergency tool retires keys it believes exposed. Every active key has the same
+authority, whatever lane it came from.
+
+**Counterfactual address.** The account is created by a CREATE2 factory from its two initial keys, rotating key
+`(c, v, 1, 0)` first and emergency key `(c, v, 0, 0)` second, with the salt
+`keccak256("one-time-key/account/v1/vault=" ‖ decimal(v))`. The address is then a function of the seed, the
+factory and the implementation alone, so a tool that holds the seed can recompute it.
+
+### Succession
+
+1. A vault's account MUST be created with exactly its two initial keys `ACTIVE`, in the order above.
+2. When the key `(v, L, i)` signs an operation, the operation SHOULD name `(v, L, i + 1)` of the same layout as
+   its replacement. It MAY instead name `(c, v, L, i + 1)` of the dedicated layout when the signing key is in the
+   fallback layout: this is how a lane migrates once the signer gains support. A lane MUST NOT migrate back.
+3. A wallet MUST NOT name a lower index than the signing key's as replacement. It MUST NOT name a key that has
+   signed anywhere, including for an operation that was never included.
 
 ### Wallet requirements
 
-A wallet that derives keys by this ERC:
+TBD?
 
-1. MUST NOT request, store or transmit an extended public key at or above the vault node `m/44'/60'/a'`, or at
-   `m/44'/60'/a'/L` in the `strict` profile. It SHOULD request one address at a time from the signer.
-2. MUST bind each vault to one chain, and MUST NOT authorize a vault's keys in an account on a second chain. It
-   SHOULD record which vault is bound to which chain and refuse to reuse one.
-3. Before signing with a key, and before naming a key as successor, SHOULD check that the key's address has never
-   sent a transaction as an EOA on the chain (`eth_getTransactionCount` is `0`), and MUST refuse if it has.
-4. MUST NOT use vault numbers above 89, so accounts `0'` to `10'` stay free for ordinary wallets.
-5. SHOULD let the user display the successor's address on the signer itself, derived there from its path, so the
-   user can check it against the successor named in the message they sign.
+- Successor check (i.e. checking that this is the correct successor address being rotated)
+- Tell the user which layout a vault uses 
+- Migrate as soon as the signer allows.
+- Replace any pending operation quickly (the replacement is signed by the same key)
+- Prefer submission paths that do not broadcast the operation publicly (?)
 
-### Recovery
+### Signer requirements
 
-Given a seed, a profile, a chain and a way to compute the account address from its initial keys (for example a
-CREATE2 factory's `getAddress`), a wallet finds an account's current keys as follows:
+A signer, whether a hardware wallet or any other device holding the seed, that supports the dedicated layout
+MUST apply the following policy to every path under `m/P'/60'/E'`:
+
+1. MUST NOT return a public key or extended public key for any node at or below `m/P'/60'/E'`, to any host,
+   with or without confirmation. It MAY return addresses. It SHOULD NOT export the extended public key of the
+   root `m` or of `m/P'` either, since a quantum attacker derives the whole subtree from one.
+2. MUST accept the path shape of the dedicated layout with its ranges. It MUST reject any other path under
+   `m/P'/60'/E'`.
+3. MUST sign with these keys only the EIP-712 form of the operation (signature type `v = 27/28`), only when the
+   `chainId` of the ERC-4337 domain equals the `c` component of the path. It MUST NOT sign raw hashes,
+   typed data it receives only as a hash, EIP-191 personal messages, transactions or EIP-7702 authorizations
+   with them.
+4. SHOULD read the replacement key from the first word of `callData` after the selector, derive
+   `(c, v, L, i + 1)` itself, then tell the user whether the two match. It MAY refuse to sign when they do not.
+
+No requirement is placed on signers for the fallback layout.
+
+### Key discovery
+
+Given a seed, a chain `c` and the factory, a wallet finds the accounts on `c` and their keys as follows.
+
+**Accounts.** In the dedicated layout, compute the address of vault `v` from its initial keys for
+`v = 0, 1, 2, …` and stop at the first address without code: vault numbers on a chain are contiguous. 
+In the fallback layout, compute the address of every vault `v ≤ 89` and keep those with code on
+`c`. An account created in the fallback layout keeps its address after migration, so it is found by the fallback
+scan even if all its keys now live in the dedicated layout.
+
+**Keys.** For each account and each lane, walk `i = 0, 1, 2, …` and read the state of the key at `i` in the
+layout the account was created in and, if the account was created in the fallback layout, also in the dedicated
+layout at the same `v`. An index is *touched* if either key is not `UNUSED`. Stop after `gap` consecutive
+untouched indices beyond the last touched one, or at a hard cap. A gap of 2 and a cap of 64 are reasonable
+defaults. Every `ACTIVE` key found is a current key of that lane.
 
 ```
-for v in 0..89:
-    A = accountAddress(key(v, 0, 0), key(v, 1, 0))
-    if A has code on the chain:
-        for L in (0, 1):
-            # states along a lane are monotone: RETIRED ... RETIRED, ACTIVE, UNUSED ... UNUSED
-            i = first index such that A.keyState(address(key(v, L, i))) != RETIRED
-            if A.keyState(address(key(v, L, i))) == ACTIVE:
-                the current key of lane L is (v, L, i)
-            else if i > 0:
-                lane L is broken: key i-1 named a successor not derived from this seed
+for each account A on chain c, for L in (0, 1):
+    touched = -1
+    for i in 0 .. cap:
+        states = { A.keyState(address(k)) for k in keysAt(A, v, L, i) }
+        if any s != UNUSED in states:
+            touched = i
+            report the ACTIVE ones as current keys of lane L
+        else if i - touched > gap:
+            break
 ```
 
-Because the states are monotone, the first non-RETIRED index can be found with an exponential search followed by
-a binary search, in about `2 · log2(n)` lookups after `n` operations.
-
-A vault whose account is not yet deployed has, by definition, `(v, 0, 0)` and `(v, 1, 0)` ACTIVE and every other
-key UNUSED.
+A scan can only find keys it can derive. An `ACTIVE` key the scan cannot derive is foreign to this seed and
+MUST be reported, never assumed usable. An `UNUSED` key is not thereby known to be fresh: it may have signed an
+operation that was never included. A replacement chosen from a scan alone MUST take an index above every
+touched index in its lane, leaving a gap of at least one unused index.
 
 ## Rationale
 
-**Hardware-wallet path rules.** Trezor firmware, with default ("strict") safety checks, signs Ethereum messages
-only for a few path shapes. The BIP-44 shape is `m/44'/coin'/account'/change/index` with `account' ≤ 100'`
-(hardened), `change ∈ {0, 1}` and `index ≤ 1,000,000`, both non-hardened. A per-key hardened counter such as
-`m/44'/60'/(10000 + n)'/…`, or a chain ID in the `change` slot, is refused. The only workaround is a safety-check
-setting that warns on every signature and relaxes other protections. This ERC therefore uses:
+**Two layouts.** One-time keys are safe only if no public key leaves the signer before its one signature. A
+signer cannot enforce that under `m/44'/60'`: wallets such as MetaMask depend on extended public keys exported
+from that namespace without confirmation. The dedicated layout gives the signer a subtree it can refuse to
+export from. Hardening every level there stops a classical attacker from deriving siblings out of an extended
+public key or one leaked child key. It however does not stop a quantum attacker, who recovers the node's private key
+from any exported extended public key and then every descendant. Instead, the export ban in signer requirement 1 is the
+real protection. The fallback layout exists because no signer implements it yet. It is a compatibility layout,
+as safe as the hosts it was used from.
 
-- the **address index** for the per-key counter (a million operations per lane);
-- the **change** slot for the lane, which has exactly the two values needed;
-- the **account** slot for the vault, so vaults are separated by hardened derivation.
+**Why a new purpose** TBD
 
-**No chain ID in the path.** There is no room for it in the shape above. Keeping one vault per chain gives the
-same separation, provided wallets follow requirement 2. A consequence is that a user's accounts have different
-addresses on different chains. Using the same keys across chains to get the same address would expose a key on
-one chain while it is still ACTIVE on another.
+**Chain ID in the path.** A key that is `ACTIVE` in accounts on two chains is burned on both by a single
+operation. With the chain in the path, the keys of one chain do not exist on another, so cross-chain reuse is
+ruled out by construction. Vault numbering becomes deterministic as well: seed plus chain gives the vaults, with
+no record to keep. The fallback layout has no slot for the chain, so a wallet has to bind each of its vaults to
+one chain by rule instead. 
 
-**Accounts counted down from `100'`.** Ordinary wallets use low account numbers on the same seed: `m/44'/60'/0'/0/i`
-(MetaMask, Trezor Suite), `m/44'/60'/a'/0/0` for small `a` (Ledger Live), `m/44'/60'/0'/i` (legacy). Starting at
-`100'` and reserving `0'…10'` makes a collision unlikely. Wallet requirement 3 catches the rest.
+**Why the fallback has this shape.** Trezor firmware, with default safety checks, signs Ethereum messages only
+for a few path shapes. The BIP-44 shape is `m/44'/coin'/account'/change/index` with `account' ≤ 100'`,
+`change ∈ {0, 1}` and `index ≤ 1,000,000`, the last two non-hardened. A hardened `change` or `index`, a chain ID
+in any slot, or a per-key hardened counter is refused. The fallback layout therefore uses the address index for
+the per-key counter, the change slot for the lane, the account slot for the vault.
 
-**Both lanes in one account node.** The exit lane exists so an emergency tool can work without the normal
-wallet's state. It is not a second security factor: both lanes come from the same seed and have the same power
-over the account, so putting them under different hardened accounts would add nothing.
-
-**Index-based successors.** A successor that is always "the next index" is what makes recovery a search over
-public state, with no record to keep and no wallet-specific metadata.
-
-**Optional `hardened` profile.** It removes the non-hardened sibling risk entirely (see Security Considerations)
-at the cost of today's Trezor compatibility. It is included so wallets and signers that allow it can use it now,
-and so a small firmware change (allowing `m/44'/60'/[0-100]'/[0,1]'/[0-1000000]'`) would make it the better
-default.
+**Successor check on the signer.** The signed operation names the replacement and the signer can display it,
+but a user cannot tell their own hex address from an attacker's. Signer requirement 4 moves the comparison into the device,
+which can derive `(c, v, L, i + 1)` itself.
 
 ## Backwards Compatibility
 
-The ERC introduces no new derivation function, purpose number or signer message. All paths are valid BIP-32 paths
-in the existing BIP-44 Ethereum namespace and work with current signers. The only interaction with existing
-wallets is the shared namespace, discussed in the Rationale and covered by wallet requirements 3 and 4.
+The fallback layout introduces no new derivation function, purpose number or signer message. Its paths are
+valid BIP-44 Ethereum paths and work with current signers. The only interaction with existing wallets is the
+shared namespace. Vault numbers count down from `100'` to stay clear of ordinary accounts. A wallet MUST treat
+an address that has sent a transaction as an EOA as a key that has signed.
+
+The dedicated layout introduces a new purpose number `P`. The purpose, the path shape and the ranges SHALL be
+registered as a SLIP, so that signer vendors have one reference for the pattern.
+The number SHOULD be chosen outside the ranges BIP-43 and existing SLIPs already use. Signers must recognise the
+subtree and apply the [Signer requirements](#signer-requirements). 
 
 ## Test Cases
 
-Seed: the mnemonic `all all all all all all all all all all all all`, no passphrase. With the same code, the
-standard path `m/44'/60'/0'/0/0` gives `0x73d0385F4d8E00C5e6504C6030F47BF6212736A8`, the address hardware-wallet
-test suites list for this seed.
-
-| Vault | Lane | Index | Profile | Path | Address |
-|------:|------|------:|---------|------|---------|
-| 0 | rotating | 0 | strict | `m/44'/60'/100'/0/0` | `0x7Efb3A04f9CDDb1089Cb37885A302b81B92AaCe7` |
-| 0 | rotating | 1 | strict | `m/44'/60'/100'/0/1` | `0x36Ee9D18590c04e2DAF800c0e1CdC2738746B553` |
-| 0 | rotating | 2 | strict | `m/44'/60'/100'/0/2` | `0x6eC5F24397d3c8e351719401bF46A3e5E55Bc4D3` |
-| 0 | exit | 0 | strict | `m/44'/60'/100'/1/0` | `0xdD26F641CA64eFb37C8ed759A481f3ca454A6aF5` |
-| 0 | exit | 1 | strict | `m/44'/60'/100'/1/1` | `0x553BcaF8D50d36668FD5a5BEf337dD56f6a97158` |
-| 5 | rotating | 0 | strict | `m/44'/60'/95'/0/0` | `0xD36cb86f51539f89Dac571e7DFbd2f0709397812` |
-| 5 | exit | 0 | strict | `m/44'/60'/95'/1/0` | `0xf736D9189392B74F9d257A7DF63e705aBe179573` |
-| 89 | rotating | 1000000 | strict | `m/44'/60'/11'/0/1000000` | `0xe7B8F25279e4635D03092E17b53fBC58910Dc215` |
-| 0 | rotating | 0 | hardened | `m/44'/60'/100'/0'/0'` | `0x4ebC44A60d1554895d7b159e2DCC1699641Ec61A` |
-| 0 | rotating | 1 | hardened | `m/44'/60'/100'/0'/1'` | `0xa9b7860DceDd238bd4dBaaaaD0E08BEC398835e9` |
-| 0 | exit | 0 | hardened | `m/44'/60'/100'/1'/0'` | `0x4e5a8a0b83751257f501184Ec433b270ef159897` |
-
-The `strict` rows were also derived on a Trezor Safe 5 emulator (firmware 2.13.1, default safety checks), which
-gave the same addresses. The same device refused the `hardened` path with "Forbidden key path".
+TBD
 
 ## Reference Implementation
 
 ```python
-from dataclasses import dataclass
-
-HARDENED = 0x8000_0000
-ROTATING, EXIT = 0, 1
-MAX_VAULT, MAX_INDEX = 89, 1_000_000
+EMERGENCY, ROTATING = 0, 1
+PURPOSE = None  # TBD: the purpose number assigned to this ERC
+ERC = None  # TBD: this ERC's number
 
 
-@dataclass(frozen=True)
-class KeyId:
-    vault: int
-    lane: int
-    index: int
-    profile: str = "strict"  # or "hardened"
-
-    def __post_init__(self):
-        assert 0 <= self.vault <= MAX_VAULT
-        assert self.lane in (ROTATING, EXIT)
-        assert 0 <= self.index <= MAX_INDEX
-        assert self.profile in ("strict", "hardened")
-
-    def next(self) -> "KeyId":
-        return KeyId(self.vault, self.lane, self.index + 1, self.profile)
-
-    def path(self) -> str:
-        a = 100 - self.vault
-        if self.profile == "strict":
-            return f"m/44'/60'/{a}'/{self.lane}/{self.index}"
-        return f"m/44'/60'/{a}'/{self.lane}'/{self.index}'"
-
-
-def initial_keys(vault: int, profile: str = "strict") -> tuple[KeyId, KeyId]:
-    return KeyId(vault, ROTATING, 0, profile), KeyId(vault, EXIT, 0, profile)
-
-
-def current_key(vault: int, lane: int, profile: str, key_state) -> KeyId:
-    """key_state(KeyId) -> 0 | 1 | 2, read from the account. Exponential + binary search."""
-    state = lambda i: key_state(KeyId(vault, lane, i, profile))
-    lo, hi = 0, 1  # every index below lo is RETIRED
-    while state(hi - 1) == 2:
-        lo, hi = hi, min(hi * 2, MAX_INDEX + 1)
-    while lo < hi - 1:
-        mid = (lo + hi - 1) // 2
-        if state(mid) == 2:
-            lo = mid + 1
-        else:
-            hi = mid + 1
-    if state(lo) != 1:
-        raise ValueError("lane broken" if lo > 0 else "no such vault")
-    return KeyId(vault, lane, lo, profile)
+def path(layout: str, chain_id: int, vault: int, lane: int, index: int) -> str:
+    if layout == "dedicated":
+        return f"m/{PURPOSE}'/60'/{ERC}'/{chain_id}'/{vault}'/{lane}'/{index}'"
+    return f"m/44'/60'/{100 - vault}'/{lane}/{index}"
 ```
 
-Any BIP-32 library turns `path()` into a key; with a hardware signer, the path is passed to the device as is.
+The factory arguments of a new vault are `[path(layout, c, v, ROTATING, 0), path(layout, c, v, EMERGENCY, 0)]`
+turned into addresses. Any BIP-32 library derives the key; with a hardware signer, the path is passed to the
+device as is.
 
 ## Security Considerations
 
-**Non-hardened siblings.** In BIP-32, a parent extended public key together with any one non-hardened child
-private key reveals the parent private key, and with it every sibling. Under the threat this ERC addresses,
-every retired key's private key eventually becomes known, because its public key is on chain. In the `strict`
-profile, anyone holding the extended public key of `m/44'/60'/a'` (or `m/44'/60'/a'/L`) could therefore compute
-every key of the vault, past and future, from one broken key. Some hardware wallets export these extended public
-keys to the host without on-device confirmation, so an attacker could collect them now and use them later. Wallet
-requirement 1 exists because of this, and it is why the `hardened` profile is defined. The `hardened` profile is
-not affected.
+**Public key export.** Current hardware wallets from both major vendors export extended public keys under
+`m/44'/60'` to the host with no further on-device confirmation once the PIN and passphrase, if set, have been
+entered, because wallets such as MetaMask rely on that to list addresses. On Trezor the export also bypasses
+the on-screen authorization that strict mode requires for unknown paths. Under the threat this ERC addresses, a
+public key is all an attacker needs, so an exported extended public key exposes every key under its node before
+any of them has signed. If the children are non-hardened, it reveals their public keys directly. If they are
+hardened, a quantum attacker breaks the node's own public key and derives them with the chain code. 
+That is why signer requirement 1 forbids export anywhere under the subtree, and why a fully
+hardened variant under `m/44'/60'` would not do. A signer that implements the subtree without requirement 1
+gives no protection.
 
-**Cross-chain reuse.** If a vault's keys are ACTIVE in accounts on two chains, the first signature on one chain
-exposes a key that is still ACTIVE on the other. Wallet requirement 2 forbids this. Nothing on chain can enforce
-it.
+**The fallback layout.** A vault in the fallback layout is protected only as
+long as no malicious software has run on a host its seed was used with. Its keys share a non-hardened parent, so
+one export reveals every key of the vault, including the never-used emergency key. The layout is offered so the
+scheme is usable today, not because it meets the goal of this ERC.
 
-**Successor substitution.** A signer cannot tell whether a successor address belongs to the user's seed. Host
-software that substitutes its own successor gets a valid signature that hands over the account. Wallets SHOULD
-show the successor on the signer (wallet requirement 5), and accounts SHOULD use a signed message format in
-which signers display the successor clearly. A signer could also derive `(v, L, i + 1)` itself and mark the
-successor as the user's own key; that would need a firmware change.
+**Replacement substitution.** A signer cannot tell whether a replacement address belongs to the user's seed
+unless it derives the replacement itself. Host software that substitutes its own replacement gets a valid
+signature, which hands over the account. Signer requirement 4 closes the gap. Until signers implement it, the
+only mitigation is for the wallet to let the user display the replacement's address on the signer, derived
+there from its path.
 
-**Exposure window.** One-time keys still expose each public key between broadcast and inclusion, and longer if
-the operation is withheld or reorganized out. That window is outside the scope of the derivation, but wallets
-SHOULD replace a pending operation quickly (the replacement is signed by the same key) and SHOULD prefer
-submission paths that do not broadcast the operation publicly before inclusion.
-
-**Shared namespace.** Paths of this ERC can be derived by any wallet holding the seed. A key that another wallet
-used to sign an ordinary transaction is already exposed. Wallet requirement 3 detects this on the account's
-chain, but not on other chains.
-
-**Passphrases.** A BIP-39 passphrase gives a different seed and therefore different keys and accounts. Users must
-keep the passphrase to recover.
-
-## Appendix A: Chain separation and one address across chains (non-normative)
-
-This appendix records two ideas explored during drafting. Neither is part of the specification. Both work on
-current hardware wallets without firmware changes. A.1 is an alternative way to give each chain its own keys.
-A.2 lets an account keep the same address on every chain while each chain still has its own keys; it works with
-either the vault numbers of the main text or A.1.
-
-### A.1 Chain separation by passphrase
-
-Its usability costs keep it out of the main text.
-
-**Idea.** Instead of giving each chain its own vault number, give each chain its own BIP-39 passphrase, built from
-a public convention, for example:
-
-```
-passphrase = "bunker:chain=" || decimal(chainId)
-```
-
-The paths of this ERC are then used unchanged inside that passphrase wallet. The passphrase is not a secret: the
-mnemonic remains the only secret, and anyone who knows the convention can recover the keys from it.
-
-**Properties.**
-
-- *Independent seeds per chain.* BIP-39 derives the seed with PBKDF2 over the mnemonic and the passphrase, so the
-  seeds of two chains are unrelated. Breaking every key on one chain, together with every extended public key
-  there, reveals nothing about another chain. This is stronger than separation by a hardened path component.
-- *No field-size limit.* Trezor accepts passphrases up to 50 bytes, so more than the chain can be encoded, e.g.
-  `bunker:chain=8453:vault=0`. Distinct strings give distinct seeds, so there are no collisions.
-- *No overlap with the user's ordinary wallet.* Bunker keys live in a different seed from the user's everyday EOAs,
-  so they cannot collide with EOA paths or with other conventions for the same seed.
-- *Visible on the device.* Trezor shows the passphrase for confirmation, so the user sees which chain the key
-  belongs to.
-- *No firmware change.* The host can supply the passphrase; the device asks for confirmation.
-
-**Costs.**
-
-1. *Confirmations.* Each chain is a separate passphrase session confirmed on the device (three screens on a Trezor
-   Safe 5). Anything that needs keys from many chains at once, such as committing to a list of chains so the
-   account has the same address everywhere, needs one confirmation per chain.
-2. *Users with their own passphrase.* The bunker passphrase would have to extend the user's secret passphrase.
-   Either the host learns that secret, which defeats its purpose, or the user types the full string on the device
-   for every session.
-3. *Signer support varies.* Not every signer lets the host supply a passphrase. On such signers the user would
-   type the convention string on the device, which is slow and error-prone.
-4. *Exact encoding.* The string must be specified byte for byte (ASCII only, so BIP-39's NFKD normalization does
-   not change it) so that another wallet recovers the same keys.
-5. *Same address across chains is not solved.* As with vault numbers, keys differ per chain, so the account
-   address still differs unless the account commits to all chains' keys (A.2).
-
-**Test vectors.** Mnemonic `all all all all all all all all all all all all`, path `m/44'/60'/100'/0/0` (vault 0,
-rotating key #0), checked against a Trezor Safe 5 emulator (firmware 2.13.1) with the passphrase supplied by the
-host:
-
-| Passphrase | Signer address (rotating key #0, an EOA key, not the account) |
-|---|---|
-| (none) | `0x7Efb3A04f9CDDb1089Cb37885A302b81B92AaCe7` |
-| `bunker:chain=1` | `0x15Bc1BDf54B1e3a3da74C083D0cFF1343CEc95b3` |
-| `bunker:chain=8453` | `0x7C3Ec26ecd3F9E8218fc8b85e2e09a0Ac815b7d3` |
-
-### A.2 Committing to a chain list
-
-**Problem.** Per-chain keys and one address pull in opposite directions. A counterfactual account address is
-computed from its initial keys, `CREATE2(factory, salt, initcode(initial keys))`, so if the keys differ per chain,
-so does the address. Users and applications expect one address on every chain.
-
-**Idea.** Make the address commit to the keys of *every* chain at once. At creation, the user picks a list of
-chains and assigns each its own key set: chain number `k` in the list uses vault `k` (or, with A.1, its own
-passphrase). The wallet builds a Merkle tree with one leaf per chain:
-
-```
-leaf_k = keccak256(abi.encode(chainId_k, rotatingKey0_k, exitKey0_k))
-root   = MerkleRoot(leaf_0, ..., leaf_{n-1})
-account address = CREATE2(factory, salt, initcode(root))
-```
-
-The address depends only on `root`, so it is the same on every chain in the list. To deploy on chain `C`, anyone
-submits `C`'s leaf and its Merkle proof. The account checks the proof against `root` and requires
-`chainId == block.chainid`, then activates that chain's two keys. Everything afterwards follows the main
-specification.
-
-**Properties.**
-
-- *One root secret.* All keys of all chains come from the same seed.
-- *Same address on every listed chain.*
-- *Chain separation enforced on chain.* A leaf for one chain cannot initialize the account on another, so the rule
-  that a vault is never used on two chains is enforced by the contract rather than by wallet discipline.
-- *Safe against front-running.* Anyone can deploy, but only with the user's own keys and only for the chain the
-  leaf names.
-- *Nothing is exposed.* Leaves contain addresses only; no public key is revealed before its first signature.
-- *No device interaction with vaults.* Hardware wallets return Ethereum addresses to the host without on-device
-  confirmation, so building the tree for 60 chains (120 addresses) takes seconds and no taps. With A.1, every
-  chain needs its own passphrase confirmation, which is why vault numbers are the better fit.
-- *Small cost.* A Merkle proof of a few hundred bytes at deployment, and one more stored word.
-
-**Costs.**
-
-1. *The list is fixed at creation.* A chain added later cannot get the same address. Reserving chain IDs in
-   advance helps but cannot cover unknown future chains. This limit is fundamental without cross-chain state: if
-   unassigned "spare" leaves could be claimed on any chain later, a quantum attacker could break a slot key already
-   used on one chain and claim the user's address on a chain where it is not yet deployed. Only leaves bound to a
-   chain ID in advance avoid this. An open-ended list needs cross-chain state (for example an L1 keystore) or
-   hash-based signatures for claiming new chains.
-2. *Recovery needs the list.* The seed alone no longer gives the root. Two complementary fixes: a default chain
-   list defined by the standard, so that the seed plus "default list v1" recomputes everything; and the factory
-   emitting the full list in an event on every deployment, indexed by a key derivable from the seed (for example
-   rotating key #0 of the first leaf), so the seed plus any chain where the account exists recovers the list.
-3. *Capacity.* The third path component allows about 90 vaults per seed, so at most about 90 chains across all of
-   a user's accounts. Splitting each vault's index range among several chains (for example 100 chains of 10,000
-   operations each) raises this, at the cost of separating those chains only by non-hardened derivation, which
-   brings back the extended-public-key caveat between them.
-4. *Funds sent to an unlisted chain are lost.* The address exists on every chain, but it can only be deployed on
-   chains in the list.
+**Equal authority.** Every active key can do everything, including retiring other keys and upgrading the
+account. The emergency lane is a convention about where keys are kept, not a privilege. An attacker who obtains
+any active key before it is retired has the authority of that key.
 
 ## Copyright
 
