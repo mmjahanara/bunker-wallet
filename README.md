@@ -9,7 +9,7 @@ A minimal, readable implementation of **bunker mode** (ECDSA key rotation for po
 - `src/BunkerAccountFactory.sol`: permissionless CREATE2 factory; address = f(initial keys).
 - `client/bunker/`: Python wallet + CLI. Trezor (via `trezorlib`) or software signer; self-bundling or bundler.
 - `docs/SECURITY_REVIEW.md`: review of the design (security, app compatibility, CROPS) and gas numbers.
-- `docs/DERIVATION.md`: the BIP-32/BIP-44 key derivation scheme (Trezor strict-mode compatible).
+- `docs/DERIVATION.md`: the key derivation of the ERC draft (dedicated and fallback layouts), with test vectors.
 
 ## Quick start (local chain)
 
