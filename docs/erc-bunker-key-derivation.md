@@ -28,10 +28,17 @@ Around the derivation, the ERC defines four more things:
 
 ## Motivation
 
-Should quantum computers one day recover private keys from public keys, every key that has ever signed will be at
-risk. However, before its first signature, a key is protected by a 160-bit hash: its address. An account that signs
-with each key only once, retiring it in the same operation, exposes a public key for no longer than that operation
-waits for inclusion. This works with today's hardware signers, on today's EVM and without post-quantum signatures.
+An ECDSA key reveals its public key the first time it signs. Should it become feasible to recover a private key
+from its public key, whether with a quantum computer or through a classical advance against ECDSA, every key that
+has ever signed will be at risk. Below, a *key-recovery attacker* is one who can do this. However, before its first
+signature, a key is protected by a 160-bit hash: its address. An account that signs with each key only once,
+retiring it in the same operation, exposes a public key only from the moment the operation leaves the wallet until
+the operation is final. The security assumption is therefore not that ECDSA is unbroken. It is that recovering a
+key takes longer than that window: about 15 minutes (two epochs) on Ethereum mainnet.
+
+The scheme needs no change to the EVM and no new signature scheme. It does need a firmware update on the signer.
+No hardware wallet today accepts the path below or applies the policy in
+[Signer requirements](#signer-requirements), and a signer without that policy gives no protection.
 
 Such an account will need a fresh key for every operation. However, if each wallet chose those keys in its own way, a
 few problems might arise:
@@ -123,14 +130,33 @@ factory and the implementation alone, so a tool that holds the seed can recomput
 ### Succession
 
 1. A vault's account MUST be created with exactly its two initial keys `ACTIVE`, in the order above.
-2. When the key `(c, v, L, i)` signs an operation, the operation MUST name `(c, v, L, i + 1)` as its
-   replacement.
+2. When the key `(c, v, L, i)` signs an operation, the operation MUST name as its replacement a key
+   `(c, v, L, j)` of the same lane, with `j > i`, that has never signed anything. Normally `j = i + 1`.
+3. If the key at `i + 1` has already signed, `j` is the lowest higher index whose key has not. This happens
+   when an operation was signed and then dropped, or included and then reorganized out: the chain shows the
+   key as `UNUSED`, but its public key is known.
+4. `j` SHOULD NOT exceed `i + gap`, where `gap` is the discovery gap in [Key discovery](#key-discovery).
+   A scan with that gap may not find a key beyond it.
+
+The chain cannot tell a key that has never signed from one whose operation was not included, or is no longer
+included. Only the wallet that signed can. Rules 2 and 3 therefore rest on the wallet's own record, as required
+below. A wallet without that record, such as one restored from the seed, follows the last rule of
+[Key discovery](#key-discovery) instead.
 
 ### Wallet requirements
 
-TBD?
+TBD: this list is not complete.
 
-- Replacement check (i.e. the wallet checks that this is the correct replacement address being rotated)
+1. A wallet MUST keep a durable record of every key it has asked the signer to sign with, written before the
+   signature is requested. An entry is never removed, whether or not the operation is included.
+2. A wallet MUST NOT name a key in that record as a replacement.
+3. A wallet MUST check that the replacement in the operation it submits is the address of the key it chose under
+   [Succession](#succession).
+4. A wallet MUST NOT treat a rotation as settled before the block that includes it is final. If the operation
+   is reorganized out, the wallet SHOULD first resubmit the same signed operation, which needs no new
+   signature. If that operation can no longer be included, the signing key is `ACTIVE` again with its public
+   key known, and the wallet SHOULD sign a new operation with it at once, naming a replacement under rule 3 of
+   [Succession](#succession).
 
 ### Signer requirements
 
@@ -139,15 +165,16 @@ under `m/P'/60'/E'`:
 
 1. MUST NOT return a public key or extended public key for any node at or below `m/P'/60'/E'`, to any host,
    with or without confirmation. It MAY return addresses. It SHOULD NOT export the extended public key of the
-   root `m` or of `m/P'` either, since a quantum attacker derives the whole subtree from one.
+   root `m` or of `m/P'` either, since a key-recovery attacker derives the whole subtree from one.
 2. MUST accept the path shape above with its ranges. It MUST reject any other path under `m/P'/60'/E'`.
 3. MUST sign with these keys only the EIP-712 form of the operation, only when the
    `chainId` of the ERC-4337 domain equals the `c` component of the path. It MUST NOT sign raw hashes,
    typed data it receives only as a hash, EIP-191 personal messages, transactions or EIP-7702 authorizations
    with them.
    <!-- todo: reconsider using `keccak256(userOpHash, next)` inside signature data -->
-4. SHOULD read the replacement key from the first word of `callData` after the selector, derive
-   `(c, v, L, i + 1)` itself, then tell the user whether the two match. It MAY refuse to sign when they do not.
+4. SHOULD read the replacement key from the first word of `callData` after the selector, take from the host the
+   index `j` of the replacement, check that `j > i`, derive `(c, v, L, j)` itself, then tell the
+   user whether the two match. It MAY refuse to sign when they do not.
 
 ### Key discovery
 
@@ -183,8 +210,9 @@ touched index in its lane, leaving a gap of at least one unused index.
 **Why such signer requirements.** One-time keys are safe only if no public key leaves the signer before its one
 signature. A signer cannot enforce that under `m/44'/60'`: wallets such as MetaMask depend on extended public keys
 exported from that namespace without confirmation. A purpose of its own gives the signer a subtree it can refuse to
-export from. Hardening every level there stops a classical attacker from deriving siblings out of an extended public
-key or one leaked child key. It however does not stop a quantum attacker, who recovers the node's private key from any
+export from. Hardening every level there stops an attacker who cannot recover keys from deriving siblings out of an
+extended public key or one leaked child key. It however does not stop a key-recovery attacker, who recovers the
+node's private key from any
 exported extended public key and then every descendant, hence the export ban in signer requirement 1.
 
 **A purpose of its own.** BIP-43 identifies a scheme by its purpose number. Signers scope their path policies
@@ -200,14 +228,24 @@ no record to keep.
 
 **Replacement check on the signer.** The signed operation names the replacement and the signer can display it, but a
 user cannot tell their own hex address from an attacker's. Signer requirement 4 moves the comparison into the device,
-which can derive `(c, v, L, i + 1)` itself.
+which can derive `(c, v, L, j)` itself once the host has told it `j`.
+
+**Why the replacement is not always `i + 1`.** A fixed successor is simplest, but it fails after a
+reorganization. Suppose key `i` signs an operation naming `i + 1`, key `i + 1` signs the next one, and both are
+then reorganized out. The account is back at key `i`, and key `i + 1` has a public signature. Naming `i + 1`
+again would activate a key whose public key is already known. The alternative is to wait for finality before
+every next signature, which costs about 15 minutes per operation. The ERC instead lets the wallet skip to an
+index that has never signed, and makes the wallet's record the authority on which those are. The skip should
+stay within the discovery gap so that a wallet restored from the seed still finds the key.
 
 ## Backwards Compatibility
 
 This ERC introduces a new purpose number `P`. Along with the path shape and the ranges, it SHALL be
 registered as a SLIP, so that signer vendors have one reference for the pattern.
 The number SHOULD be chosen outside the ranges BIP-43 and existing SLIPs already use. Signers must recognise the
-subtree and apply the [Signer requirements](#signer-requirements). 
+subtree and apply the [Signer requirements](#signer-requirements). That is a firmware update on every hardware
+signer. Until a signer ships one, it cannot be used with this ERC: it either rejects the path or, worse, accepts
+it without the policy.
 
 ## Test Cases
 
@@ -234,7 +272,7 @@ device as is.
 to the host with no further on-device confirmation once the PIN and passphrase, if set, have been entered, because
 wallets such as MetaMask rely on that to list addresses. Under the threat this ERC addresses, a public key is all an
 attacker needs, so an exported extended public key exposes every key under its node before any of them has signed. If
-the children are non-hardened, it reveals their public keys directly. If they are hardened, a quantum attacker breaks
+the children are non-hardened, it reveals their public keys directly. If they are hardened, a key-recovery attacker breaks
 the node's own public key and derives them with the chain code. That is why signer requirement 1 forbids export
 anywhere under the subtree. A signer that implements the subtree without requirement 1 gives no protection.
 
@@ -244,10 +282,20 @@ signature, which hands over the account. Signer requirement 4 closes the gap. Un
 only mitigation is for the wallet to let the user display the replacement's address on the signer, derived
 there from its path.
 
-**Exposure window.** A one-time key still exposes its public key between broadcast and inclusion. The window
-grows if the operation is withheld or reorganized out. Wallets SHOULD replace a pending operation quickly,
-signing the replacement with the same key. They SHOULD prefer submission paths that do not broadcast the
-operation publicly before inclusion.
+**Exposure window.** A one-time key exposes its public key from the moment its operation leaves the wallet.
+Inclusion does not end the exposure. Until the block is final, a reorganization, accidental or deliberate, can
+remove the operation and return the signing key to `ACTIVE` with its public key known. The window therefore runs
+until finality: about 15 minutes (two epochs) after inclusion on Ethereum mainnet, and longer on chains whose
+finality depends on settlement elsewhere. It is longer still if the operation is withheld. Wallets SHOULD
+replace a pending operation quickly, signing the replacement with the same key. They SHOULD prefer submission
+paths that do not broadcast the operation publicly before inclusion.
+
+**Strength of an address.** A key that has not signed is protected only by its address. Finding a key for a
+given address takes about `2^160` work classically, and about `2^80` iterations of Grover's algorithm on a
+quantum computer, each of which computes a public key and its hash. Rotating keys rely on this bound only
+until they sign. The emergency key relies on it for the whole life of the account. This ERC does not raise
+that bound, which is one more reason not to present the scheme as protection against quantum computers in
+particular.
 
 **Equal authority.** Every active key can do everything, including retiring other keys and upgrading the
 account. The emergency lane is a convention about where keys are kept, not a privilege. An attacker who obtains
