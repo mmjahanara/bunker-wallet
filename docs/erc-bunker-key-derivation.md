@@ -135,8 +135,6 @@ factory and the implementation alone, so a tool that holds the seed can recomput
 3. If the key at `i + 1` has already signed, `j` is the lowest higher index whose key has not. This happens
    when an operation was signed and then dropped, or included and then reorganized out: the chain shows the
    key as `UNUSED`, but its public key is known.
-4. `j` SHOULD NOT exceed `i + gap`, where `gap` is the discovery gap in [Key discovery](#key-discovery).
-   A scan with that gap may not find a key beyond it.
 
 The chain cannot tell a key that has never signed from one whose operation was not included, or is no longer
 included. Only the wallet that signed can. Rules 2 and 3 therefore rest on the wallet's own record, as required
@@ -235,8 +233,7 @@ reorganization. Suppose key `i` signs an operation naming `i + 1`, key `i + 1` s
 then reorganized out. The account is back at key `i`, and key `i + 1` has a public signature. Naming `i + 1`
 again would activate a key whose public key is already known. The alternative is to wait for finality before
 every next signature, which costs about 15 minutes per operation. The ERC instead lets the wallet skip to an
-index that has never signed, and makes the wallet's record the authority on which those are. The skip should
-stay within the discovery gap so that a wallet restored from the seed still finds the key.
+index that has never signed, and makes the wallet's record the authority on which those are.
 
 ## Backwards Compatibility
 
